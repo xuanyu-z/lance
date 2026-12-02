@@ -23,6 +23,7 @@ use arc_swap::ArcSwap;
 use arrow_array::{ArrayRef, BooleanArray, RecordBatch, RecordBatchOptions, new_null_array};
 use arrow_schema::Schema as ArrowSchema;
 use async_trait::async_trait;
+use lance_arrow::deepcopy::deep_copy_array_sliced;
 use lance_core::datatypes::Schema;
 use lance_core::{Error, Result};
 use lance_index::mem_wal::ShardManifest;
@@ -2149,6 +2150,44 @@ struct SharedWriterState {
     max_memtable_rows: usize,
 }
 
+/// Copy the columns Blob v2 preparation passed through into allocations of
+/// their own, whenever preparation replaced some other column.
+///
+/// A batch decoded from Arrow IPC keeps all its columns in one allocation.
+/// Preparation writes the Blob v2 payloads out and replaces that column with
+/// descriptors, but the columns it passes through still point into the input
+/// allocation, so the memtable would keep every payload byte alive until it
+/// is flushed. `BatchStore::retained_bytes` counts that correctly, which makes
+/// the memtable hit `max_unflushed_memtable_bytes` while holding a small
+/// fraction of that in rows. Copying only the passed-through columns costs
+/// about what the memtable keeps, and nothing for batches without Blob v2
+/// payloads, where no column is replaced.
+fn own_passed_through_columns(input: &RecordBatch, prepared: RecordBatch) -> Result<RecordBatch> {
+    let passed_through = |(before, after): (&ArrayRef, &ArrayRef)| Arc::ptr_eq(before, after);
+    if input.num_columns() != prepared.num_columns()
+        || input
+            .columns()
+            .iter()
+            .zip(prepared.columns())
+            .all(passed_through)
+    {
+        return Ok(prepared);
+    }
+    let columns = input
+        .columns()
+        .iter()
+        .zip(prepared.columns())
+        .map(|pair| {
+            if passed_through(pair) {
+                deep_copy_array_sliced(pair.1.as_ref())
+            } else {
+                pair.1.clone()
+            }
+        })
+        .collect::<Vec<_>>();
+    Ok(RecordBatch::try_new(prepared.schema(), columns)?)
+}
+
 impl SharedWriterState {
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -2227,7 +2266,8 @@ impl SharedWriterState {
             let prepared = async {
                 let mut prepared = Vec::with_capacity(batches.len());
                 for batch in batches {
-                    prepared.push(preprocessor.preprocess_batch(&batch).await?);
+                    let output = preprocessor.preprocess_batch(&batch).await?;
+                    prepared.push(own_passed_through_columns(&batch, output)?);
                 }
                 preprocessor.finish().await?;
                 Ok(prepared)
@@ -2254,7 +2294,8 @@ impl SharedWriterState {
         let prepared = async {
             let mut prepared = Vec::with_capacity(batches.len());
             for batch in batches {
-                prepared.push(preprocessor.preprocess_batch(&batch).await?);
+                let output = preprocessor.preprocess_batch(&batch).await?;
+                prepared.push(own_passed_through_columns(&batch, output)?);
             }
             Ok(prepared)
         }
