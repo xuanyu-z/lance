@@ -108,6 +108,9 @@ pub struct ShardWriterConfig {
     /// Default: 100ms
     pub max_wal_flush_interval: Option<Duration>,
 
+    /// Compression for WAL entry bodies (default None).
+    pub wal_compression: Option<super::wal::WalCompression>,
+
     /// Times a failed WAL PUT is retried (same position, exponential backoff)
     /// before the writer self-fences. On exhaustion the writer is poisoned
     /// (`Error::writer_poisoned`) and must be reopened to replay. Absorbs
@@ -270,6 +273,7 @@ impl Default for ShardWriterConfig {
             durable_write: true,
             max_wal_buffer_size: 10 * 1024 * 1024, // 10MB
             max_wal_flush_interval: Some(Duration::from_millis(100)), // 100ms
+            wal_compression: None,
             max_wal_persist_retries: 3,
             wal_persist_retry_base_delay: Duration::from_millis(50),
             max_memtable_size: 256 * 1024 * 1024, // 256MB
@@ -319,6 +323,11 @@ impl ShardWriterConfig {
     }
 
     /// Set maximum flush interval.
+    pub fn with_wal_compression(mut self, compression: Option<super::wal::WalCompression>) -> Self {
+        self.wal_compression = compression;
+        self
+    }
+
     pub fn with_max_wal_flush_interval(mut self, interval: Duration) -> Self {
         self.max_wal_flush_interval = Some(interval);
         self
@@ -2893,7 +2902,8 @@ impl ShardWriter {
                 max_retries: config.max_wal_persist_retries,
                 base_delay: config.wal_persist_retry_base_delay,
             },
-        ));
+        )
+        .with_compression(config.wal_compression));
 
         // Fence the predecessor before replay (see `write_fence_sentinel`).
         // Epoch 1 is a fresh shard with no predecessor to fence.

@@ -17,7 +17,8 @@ use std::time::Duration;
 
 use arrow_array::RecordBatch;
 use arrow_ipc::reader::StreamReader;
-use arrow_ipc::writer::StreamWriter;
+use arrow_ipc::CompressionType;
+use arrow_ipc::writer::{IpcWriteOptions, StreamWriter};
 use arrow_schema::Schema as ArrowSchema;
 use bytes::Bytes;
 use futures::StreamExt;
@@ -1132,6 +1133,20 @@ pub struct WalReadEntry {
     pub batches: Vec<RecordBatch>,
 }
 
+/// Compression applied to WAL entry bodies (paper experiment backport).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WalCompression {
+    Zstd,
+}
+
+impl WalCompression {
+    fn ipc_codec(self) -> CompressionType {
+        match self {
+            Self::Zstd => CompressionType::ZSTD,
+        }
+    }
+}
+
 /// WAL appender for a single MemWAL shard with epoch fencing.
 ///
 /// Writes Arrow IPC entries atomically using put-if-not-exists. On conflict,
@@ -1151,6 +1166,7 @@ pub struct WalAppender {
     next_entry_position_hint: AtomicU64,
     /// Retry budget for transient persistence failures before self-fencing.
     retry: WalRetryConfig,
+    compression: Option<WalCompression>,
 }
 
 impl WalAppender {
@@ -1212,7 +1228,13 @@ impl WalAppender {
             next_entry_position: Mutex::new(None),
             next_entry_position_hint: AtomicU64::new(next_entry_position_hint_seed),
             retry,
+            compression: None,
         }
+    }
+
+    pub(crate) fn with_compression(mut self, compression: Option<WalCompression>) -> Self {
+        self.compression = compression;
+        self
     }
 
     /// Shard id.
@@ -1263,12 +1285,18 @@ impl WalAppender {
         generation: Option<u64>,
     ) -> Result<WalAppendResult> {
         validate_appender_batches(&batches)?;
-        let wal_data = Bytes::from(serialize_appender_batches(
-            &batches,
-            self.writer_epoch,
-            target,
-            generation,
-        )?);
+        let wal_data = Bytes::from(match self.compression {
+            None => serialize_appender_batches(&batches, self.writer_epoch, target, generation, None)?,
+            Some(compression) => {
+                let (batches, epoch, target) =
+                    (batches.clone(), self.writer_epoch, target.cloned());
+                tokio::task::spawn_blocking(move || {
+                    serialize_appender_batches(&batches, epoch, target.as_ref(), generation, Some(compression))
+                })
+                .await
+                .map_err(|e| Error::io(format!("WAL compression task failed: {e}")))??
+            }
+        });
         let wal_bytes = wal_data.len();
         let num_batches = batches.len();
         let num_rows = batches.iter().map(RecordBatch::num_rows).sum();
@@ -1580,6 +1608,7 @@ fn serialize_appender_batches(
     writer_epoch: u64,
     target: Option<&MemTableDataTarget>,
     generation: Option<u64>,
+    compression: Option<WalCompression>,
 ) -> Result<Vec<u8>> {
     let schema = batches[0].schema();
     let mut metadata = schema.metadata().clone();
@@ -1617,9 +1646,12 @@ fn serialize_appender_batches(
         schema.fields().to_vec(),
         metadata,
     ));
+    let options = IpcWriteOptions::default()
+        .try_with_compression(compression.map(WalCompression::ipc_codec))
+        .map_err(|e| Error::io(format!("invalid WAL compression: {}", e)))?;
     let mut buffer = Vec::new();
     {
-        let mut writer = StreamWriter::try_new(&mut buffer, &ipc_schema)
+        let mut writer = StreamWriter::try_new_with_options(&mut buffer, &ipc_schema, options)
             .map_err(|e| Error::io(format!("failed to create Arrow IPC stream writer: {}", e)))?;
         for batch in batches {
             writer.write(batch).map_err(|e| {
@@ -2899,7 +2931,7 @@ mod tests {
         let batch = create_test_batch(&schema, 1);
 
         let bytes =
-            serialize_appender_batches(std::slice::from_ref(&batch), 7, None, None).unwrap();
+            serialize_appender_batches(std::slice::from_ref(&batch), 7, None, None, None).unwrap();
         let decoded = deserialize_appender_batches(Bytes::from(bytes)).unwrap();
         assert_eq!(decoded.generation, None, "the batch cannot supply one");
         assert_eq!(decoded.writer_epoch, 7, "nor speak for the writer's epoch");
@@ -2910,7 +2942,7 @@ mod tests {
             "nor pass itself off as a fence sentinel, which carries no batches"
         );
 
-        let bytes = serialize_appender_batches(&[batch], 7, None, Some(4)).unwrap();
+        let bytes = serialize_appender_batches(&[batch], 7, None, Some(4), None).unwrap();
         let decoded = deserialize_appender_batches(Bytes::from(bytes)).unwrap();
         assert_eq!(decoded.generation, Some(4));
     }

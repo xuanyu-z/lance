@@ -324,6 +324,7 @@ pub use sharding::{
     evaluate_sharding_spec, evaluate_sharding_spec_with_embedded_columns,
     evaluate_sharding_spec_with_source_columns,
 };
+pub use wal::WalCompression;
 pub use wal::{BatchDurableWatcher, WalAppendResult, WalAppender, WalReadEntry, WalTailer};
 pub use write::SealFence;
 pub use write::ShardWriter;
