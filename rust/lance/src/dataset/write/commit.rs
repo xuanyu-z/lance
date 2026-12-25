@@ -14,6 +14,7 @@ use lance_table::transaction::Transaction;
 use lance_table_runtime::{CommitBuilder as RuntimeCommitBuilder, Table};
 
 use crate::dataset::refs::{BranchReservation, Branches};
+use crate::index::provenance::CoverageWalks;
 use crate::index::vector::ivf::PrevalidatedVectorContracts;
 use crate::io::commit::LanceCommitHook;
 use crate::session::Session;
@@ -31,6 +32,9 @@ pub struct CommitBuilder<'a> {
     session: Option<Arc<Session>>,
     local_built_indices: Vec<IndexMetadata>,
     prevalidated_vector_contracts: Option<PrevalidatedVectorContracts>,
+    /// Shared by the commits [`Self::execute_with_decision`] makes, so a
+    /// later round continues the coverage walks of an earlier one.
+    coverage_walks: CoverageWalks,
 }
 
 pub use lance_table_runtime::commit::{
@@ -47,6 +51,7 @@ impl<'a> CommitBuilder<'a> {
                 session: None,
                 local_built_indices: Vec::new(),
                 prevalidated_vector_contracts: None,
+                coverage_walks: CoverageWalks::default(),
             },
             WriteDestination::Uri(uri) => Self {
                 inner: RuntimeCommitBuilder::new(uri),
@@ -54,6 +59,7 @@ impl<'a> CommitBuilder<'a> {
                 session: None,
                 local_built_indices: Vec::new(),
                 prevalidated_vector_contracts: None,
+                coverage_walks: CoverageWalks::default(),
             },
         }
     }
@@ -599,6 +605,7 @@ impl<'a> CommitBuilder<'a> {
             session: self.session.clone(),
             local_built_indices: self.local_built_indices.clone(),
             prevalidated_vector_contracts: self.prevalidated_vector_contracts.clone(),
+            coverage_walks: self.coverage_walks.clone(),
         }
     }
 
@@ -672,7 +679,8 @@ impl<'a> CommitBuilder<'a> {
                 .with_read_dataset(self.dataset, read_version)
                 .with_initial_history_lock(lock)
                 .with_local_built_indices(self.local_built_indices)
-                .with_prevalidated_vector_contracts(self.prevalidated_vector_contracts),
+                .with_prevalidated_vector_contracts(self.prevalidated_vector_contracts)
+                .with_coverage_walks(self.coverage_walks),
         );
         let inner = self
             .inner
